@@ -221,3 +221,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Source dataset is larger than GitHub's file size limit
+ratebeer_for_model.xls
