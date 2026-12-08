@@ -6,6 +6,7 @@
 
 # 4.1 IMPORT LIBRARIES AND LOAD SAVED FILES============================================================================
 # Import Streamlit and the recommendation function.--------------------------------------------------------------------
+import html
 from pathlib import Path
 import joblib
 import numpy as np
@@ -119,6 +120,9 @@ def load_catalog(catalog_path: Path = CATALOG_PATH) -> pd.DataFrame:
         df["beer_index"] = df["beer_index"].astype(int)
 
     df["beer/ABV"] = pd.to_numeric(df["beer/ABV"], errors="coerce")
+    # The raw data stores some characters as HTML entities (e.g. "&#40;IPA&#41;").
+    for col in ("beer/name", "beer/style"):
+        df[col] = df[col].map(lambda v: html.unescape(v) if isinstance(v, str) else v)
     return df.reset_index(drop=True)
 
 # Keep data preparation and model training in BeerModel.ipynb.---------------------------------------------------------------
@@ -177,50 +181,65 @@ if "recs_status" not in st.session_state:
 if "validation_messages" not in st.session_state:
     st.session_state.validation_messages = []
 
-search_text = st.text_input(
-    "Search beers by name or style",
-    placeholder="Type a beer name or style (like IPA, Stout, or Pilsener)",
-    help="Type any keyword to narrow down matching beers.",
-)
-
+usable_df["style_label"] = usable_df["beer/style"].fillna("Unknown style").astype(str)
 usable_df["option_label"] = (
-    usable_df["beer/name"].astype(str)
-    + " ("
-    + usable_df["beer/style"].fillna("Unknown style").astype(str)
-    + ")"
+    usable_df["beer/name"].astype(str) + " (" + usable_df["style_label"] + ")"
+)
+# Two different beers can share a name and style; add the ID so every label is unique.
+dup_mask = usable_df["option_label"].duplicated(keep=False)
+usable_df.loc[dup_mask, "option_label"] = (
+    usable_df.loc[dup_mask, "option_label"] + " #" + usable_df.loc[dup_mask, "beer_id_str"]
 )
 label_to_id = dict(zip(usable_df["option_label"], usable_df["beer_id_str"]))
+id_to_label = dict(zip(usable_df["beer_id_str"], usable_df["option_label"]))
 id_to_row = {row["beer_id_str"]: row for _, row in usable_df.iterrows()}
+all_styles = sorted(usable_df["style_label"].unique().tolist())
+
+# Let users limit the beer list to certain beer types.---------------------------------------------------------------
+selected_styles = st.multiselect(
+    "Filter by beer type",
+    options=all_styles,
+    key="style_filter",
+    placeholder="All beer types",
+    help="Pick one or more beer types to show only those beers. Leave empty to show all beers.",
+)
 
 filtered_df = usable_df
-if search_text.strip():
-    q = search_text.strip().lower()
-    filtered_df = usable_df[
-        usable_df["beer/name"].astype(str).str.lower().str.contains(q, na=False)
-        | usable_df["beer/style"].astype(str).str.lower().str.contains(q, na=False)
-    ]
+if selected_styles:
+    filtered_df = usable_df[usable_df["style_label"].isin(selected_styles)]
+
+# The beer picker keeps its value in st.session_state["beer_select"], and
+# st.session_state.selected_ids is the source of truth. The options list is
+# sorted and passed without a `default`, so the widget stays the same between
+# reruns. (Before, a changing `default` and reordered options gave Streamlit a
+# new widget after every pick, and the next pick was lost.)
+def sync_selected_beers():
+    chosen = st.session_state.get("beer_select", [])
+    new_ids = list(dict.fromkeys(label_to_id[lbl] for lbl in chosen if lbl in label_to_id))
+    for rid in set(st.session_state.selected_ids) - set(new_ids):
+        st.session_state.pop(f"rating_{rid}", None)
+    st.session_state.selected_ids = new_ids
 
 current_labels = [
-    id_to_row[bid]["option_label"]
-    for bid in st.session_state.selected_ids
-    if bid in id_to_row
+    id_to_label[bid] for bid in st.session_state.selected_ids if bid in id_to_label
 ]
-options = list(dict.fromkeys(current_labels + filtered_df["option_label"].tolist()))
+# Keep already-picked beers available even if the filter hides their type.
+options = sorted(set(filtered_df["option_label"].tolist()) | set(current_labels))
 
-chosen_labels = st.multiselect(
+# Restore the picker's value if the filter changed its options or a reset cleared it.
+if st.session_state.get("beer_select") != current_labels:
+    st.session_state["beer_select"] = current_labels
+
+st.multiselect(
     "Select 3 to 5 beers",
     options=options,
-    default=current_labels,
+    key="beer_select",
+    on_change=sync_selected_beers,
+    max_selections=5,
+    placeholder="Choose beers",
 )
 
-selected_ids = list(
-    dict.fromkeys(label_to_id[lbl] for lbl in chosen_labels if lbl in label_to_id)
-)
-
-removed_ids = set(st.session_state.selected_ids) - set(selected_ids)
-for rid in removed_ids:
-    st.session_state.pop(f"rating_{rid}", None)
-
+selected_ids = [bid for bid in st.session_state.selected_ids if bid in id_to_label]
 st.session_state.selected_ids = selected_ids
 st.session_state.ratings = {
     bid: st.session_state.ratings.get(bid, 3) for bid in selected_ids
@@ -229,15 +248,13 @@ st.session_state.ratings = {
 # Add a rating control for each selected beer.----------------------------------------------------------------------
 for bid in selected_ids:
     row = id_to_row[bid]
-    slider_key = f"rating_{bid}"
-    if slider_key not in st.session_state:
-        st.session_state[slider_key] = int(st.session_state.ratings.get(bid, 3))
-    st.session_state.ratings[bid] = st.slider(
+    rating_key = f"rating_{bid}"
+    if st.session_state.get(rating_key) not in (1, 2, 3, 4, 5):
+        st.session_state[rating_key] = int(st.session_state.ratings.get(bid, 3))
+    st.session_state.ratings[bid] = st.selectbox(
         f"Rate {row['beer/name']} (1–5)",
-        min_value=1,
-        max_value=5,
-        step=1,
-        key=slider_key,
+        options=[1, 2, 3, 4, 5],
+        key=rating_key,
     )
 
 # Add a "Get Recommendations" button.-------------------------------------------------------------------------------
@@ -359,13 +376,15 @@ def reset_selections():
     st.session_state.recs_df = None
     st.session_state.recs_status = None
     st.session_state.validation_messages = []
+    st.session_state["beer_select"] = []
+    st.session_state["style_filter"] = []
 
 st.button("Reset Selections", key="reset_main", on_click=reset_selections)
 
 # 4.6 HCI PRINCIPLES===========================================================================================
 # Visibility: Make instructions and buttons easy to find.------------------------------------------------------
 st.markdown("### How It Works")
-st.info("Search or pick 3–5 beers, set each rating from 1 to 5, then click Get Recommendations.")
+st.info("Filter by beer type (optional), pick 3–5 beers, choose a rating from 1 to 5, then click Get Recommendations.")
 
 # Feedback: Show loading, success, and error messages.-------------------------------------------------------
 if st.session_state.get("recs_status") == "success":
@@ -399,7 +418,7 @@ st.caption(
 
 # Accessibility: Use clear labels and readable text.---------------------------------------------------------------------------------------
 st.markdown(
-    "Use the search box above to filter by name or style, and use the sliders to adjust ratings from 1 to 5."
+    "Use the beer type filter above to narrow the list, and use the dropdowns to choose a rating from 1 to 5 for each beer."
 )
 
     
